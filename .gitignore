@@ -32,6 +32,7 @@
 /legacy-funghi-index/
 
 # Local environment files
+AGENTS.md
 **/.env
 **/.env*.local
 

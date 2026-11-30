@@ -27,12 +27,6 @@ Leggere `../AGENTS.md` prima di lavorare nel repository.
   delle email di servizio.
 - `account-rights-frontend-handoff.md`: RPC e flussi export/cancellazione per
   web e mobile.
-- `account-cutover-preflight.md`: esito pre-cutover, blocker e sequenza
-  operativa staging/produzione per le tre migration account.
-- `sec-001-web-handoff.md`: requisiti minimi di logging privacy per il
-  repository web separato.
-- `security-audit-backend-handoff.md`: compatibilita client dopo admission GPX,
-  quote aggregate e rimozione dell'oracle lifecycle cross-user.
 - `dependency-security-runbook.md`: lock Python, dependency gate, SBOM,
   eccezioni advisory e verifica sicura della chiave Google storica.
 - `user-accounts-gpx-contract.md`: contratto tecnico corrente di account e GPX.

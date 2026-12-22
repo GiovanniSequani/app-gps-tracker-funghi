@@ -83,6 +83,3 @@ export type IndexHistoryLoader = (
 ) => Promise<IndexHistoryPointData>;
 
 export type IndexHistoryState = ResourceState<IndexHistoryPointData>;
-
-/** Reserved UI seam for a future forecast without changing the observed contract. */
-export type IndexHistoryForecastDay = IndexHistoryDay;

@@ -290,6 +290,58 @@ The manifest is the authoritative contract and repeats field offsets, scales,
 nodata values, labels, thresholds, scoring notes, source checksums, chunk byte
 lengths, raw byte lengths, and compressed-payload checksums.
 
+## Exact point index history
+
+The dedicated public Storage bucket is `index-history`; it is independent from
+`tiles`, `terrain`, and `index-data`, and clients never use Storage listing:
+
+```text
+/storage/v1/object/public/index-history/current.json
+/storage/v1/object/public/index-history/<version>/manifest.json
+/storage/v1/object/public/index-history/<version>/chunks/rRR_cCC.bin.zlib
+```
+
+`current.json` contains `version`, `index_date`, `date_from`, `date_to`,
+`day_count`, `manifest_path`, and `dataset_sha256`. Publication uploads and
+verifies every immutable chunk and the version manifest before switching this
+pointer. Only after the verified switch are the chunk paths explicitly listed
+by the previous manifest deleted. A failed staging upload therefore leaves the
+previous pointer usable, and normal cleanup keeps only the current version.
+
+The spatial contract is exactly the same as `index-data`: EPSG:4326, `500 ×
+700`, `0.003°`, ascending coordinates, the same bbox/origins, and 50×50 chunks.
+Use the same row, column, chunk and local-cell formulas. Downloading one chunk
+is sufficient for the complete history of the selected cell.
+
+The normal manifest `dates` array contains 28 calendar dates from `D-27` through
+`D`, in chronological order, and is the date axis for both fields. It also provides
+`available_dates` and `missing_dates`. A missing daily NetCDF is represented by
+IEEE float32 `NaN` at that date for both species; values are never interpolated.
+
+For the normal 28-day dataset, every uncompressed row-major cell occupies 224
+little-endian bytes:
+
+| Offset | Field | Type | Shape | Decode |
+|---:|---|---|---:|---|
+| 0 | `porcini_score` | float32 | `[28]` | exact scores aligned to `dates`; `NaN` is nodata |
+| 112 | `finferli_score` | float32 | `[28]` | exact scores aligned to `dates`; `NaN` is nodata |
+
+Do not hardcode 28, 112, or 224 in clients: use `day_count`, field
+`offset_bytes`, field `shape`, and `bytes_per_cell_uncompressed` from the
+manifest. To read one cell after zlib decompression:
+
+```text
+cell_index = local_row * chunk.cols + local_col
+cell_offset = cell_index * binary_layout.bytes_per_cell_uncompressed
+field_offset = cell_offset + field.offset_bytes
+score[i] = little_endian_float32(field_offset + i * 4)
+date = dates[i]
+```
+
+Every score preserves the original NetCDF float32 bits. No value is sampled
+from tile colours and no diagnostics are included. Verify the chunk byte length
+and SHA-256 from its manifest entry before decoding.
+
 ## Backend commands
 
 Build/validate weather locally:
@@ -328,6 +380,25 @@ Publish the exact point scores and porcini diagnostics:
 python -m backend.scripts.publication.publish_index_point --index-date YYYY-MM-DD
 ```
 
+Build/validate the rolling point history locally:
+
+```powershell
+python -m backend.scripts.publication.publish_index_history --index-date YYYY-MM-DD --dry-run
+```
+
+Publish the rolling point history:
+
+```powershell
+python -m backend.scripts.publication.publish_index_history --index-date YYYY-MM-DD
+```
+
+The script creates the public `index-history` bucket if missing. No SQL
+migration is required. The daily pipeline publishes history once, for the
+newest date processed in that run, after the existing point-index and weather
+publication attempts. Use `--skip-index-history-publication` for an explicit
+skip. A failure is reported in the final pipeline error while the previous
+`index-history/current.json` remains valid.
+
 The daily pipeline publishes weather only after successful index and tile work
 for that date (or directly after the index when `--skip-tiles` is used). A
 weather failure is logged and returned as a non-zero pipeline result only after
@@ -346,3 +417,21 @@ Apply `backend/supabase/migrations/202607250001_public_weather_and_terrain.sql`
 in the Supabase SQL Editor as a project owner. The backend REST key cannot run
 arbitrary migration SQL, so merely running the Python publishers does not apply
 the migration.
+
+## Tile retention and orphan recovery
+
+Daily tile cleanup first removes superseded versions of the same date, then
+applies the 30-day retention. Retention also probes expired prefixes known from
+the local tile directories, including those already absent from `tile_sets.json`.
+This is necessary because publication can prune manifest dates before Storage
+cleanup runs. Recent unpublished prefixes are not deleted or added to the manifest.
+
+Deletion uses local PNG inventories and verifies each prefix is empty. Missing
+inventories or residual objects trigger listing only within that exact expired
+prefix, never recursive discovery of the whole bucket. A deletion/verification
+failure prevents the cleanup from publishing a new manifest. Prefixes absent
+from both the manifest and local inventory require a separate inventory audit;
+keep local inventories until remote retention has completed.
+
+Preview: `python -m backend.scripts.tiles.01_build_tiles_gdal --cleanup-only --retention-days 30 --dry-run`.
+Logs distinguish `manifest`, `kept`, `expired` and `orphan_expired` counts.

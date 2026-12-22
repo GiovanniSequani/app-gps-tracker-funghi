@@ -55,4 +55,8 @@ module.exports = ({ config }) => ({
       : defaultSupabaseUrl,
     supabaseAnonKey: env.EXPO_PUBLIC_SUPABASE_ANON_KEY,
   },
+  updates: {
+    ...config.updates,
+    enabled: env.FUNGHITRACKER_OTA_MODE === 'preview',
+  },
 });

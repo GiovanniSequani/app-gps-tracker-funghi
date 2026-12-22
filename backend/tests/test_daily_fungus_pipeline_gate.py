@@ -66,3 +66,19 @@ def test_index_point_publication_command_uses_date_and_env_file() -> None:
         "--env-file",
         "backend/.env",
     ]
+
+
+def test_index_history_publication_command_uses_date_and_env_file() -> None:
+    assert pipeline.index_history_publication_command(
+        "python",
+        "2026-07-26",
+        "backend/.env",
+    ) == [
+        "python",
+        "-m",
+        "backend.scripts.publication.publish_index_history",
+        "--index-date",
+        "2026-07-26",
+        "--env-file",
+        "backend/.env",
+    ]

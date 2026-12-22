@@ -10,6 +10,10 @@ expo-env.d.ts
 /ios/
 /android/
 .kotlin/
+.playwright-cli/
+src/forecast/__tests__/preview/
+store-assets/
+sha-256_*.txt
 *.orig.*
 *.jks
 *.p8

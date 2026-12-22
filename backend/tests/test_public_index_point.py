@@ -272,3 +272,87 @@ def test_storage_verification_reads_bypass_stale_cdn_cache() -> None:
     assert isinstance(headers, dict)
     assert headers["Cache-Control"] == "no-cache, no-store, max-age=0"
     assert headers["Pragma"] == "no-cache"
+
+
+def test_transient_connection_error_resets_transport_before_idempotent_retry() -> None:
+    class FlakySession:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.closed = 0
+
+        def request(self, method: str, url: str, **kwargs: object) -> requests.Response:
+            self.calls += 1
+            if self.calls == 1:
+                raise requests.ConnectionError("Stream reset by remote peer")
+            response = requests.Response()
+            response.status_code = 204
+            response._content = b""
+            return response
+
+        def close(self) -> None:
+            self.closed += 1
+
+    session = FlakySession()
+    client = SupabaseClient("https://example.supabase.co", "service-key", retries=2, session=session)
+
+    client.rest_upsert("public_weather_cells", [], on_conflict="version,row_idx,col_idx")
+
+    assert session.calls == 2
+    assert session.closed == 1
+
+
+def test_long_publication_rotates_transport_before_gateway_stream_limit() -> None:
+    class Session:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.closed = 0
+
+        def request(self, method: str, url: str, **kwargs: object) -> requests.Response:
+            self.calls += 1
+            response = requests.Response()
+            response.status_code = 204
+            response._content = b""
+            return response
+
+        def close(self) -> None:
+            self.closed += 1
+
+    session = Session()
+    client = SupabaseClient(
+        "https://example.supabase.co",
+        "service-key",
+        session=session,
+        max_requests_per_connection=2,
+    )
+
+    for _ in range(3):
+        client.rest_upsert("public_weather_cells", [], on_conflict="version,row_idx,col_idx")
+
+    assert session.calls == 3
+    assert session.closed == 1
+
+
+def test_publication_requests_use_bounded_connect_and_read_timeouts() -> None:
+    class Session:
+        def __init__(self) -> None:
+            self.timeout = None
+
+        def request(self, method: str, url: str, **kwargs: object) -> requests.Response:
+            self.timeout = kwargs["timeout"]
+            response = requests.Response()
+            response.status_code = 204
+            response._content = b""
+            return response
+
+    session = Session()
+    client = SupabaseClient(
+        "https://example.supabase.co",
+        "service-key",
+        timeout_seconds=20,
+        connect_timeout_seconds=5,
+        session=session,
+    )
+
+    client.rest_upsert("public_weather_cells", [], on_conflict="version,row_idx,col_idx")
+
+    assert session.timeout == (5, 20)

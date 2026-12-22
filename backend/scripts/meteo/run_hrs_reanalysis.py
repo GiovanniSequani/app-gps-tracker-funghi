@@ -42,10 +42,21 @@ def local_index_dates(index_dir: Path) -> tuple[date, ...]:
     return tuple(sorted(values))
 
 
-def affected_index_dates(changed_weather_dates: tuple[date, ...], available_indices: tuple[date, ...]) -> tuple[date, ...]:
+def affected_index_dates(
+    changed_weather_dates: tuple[date, ...],
+    available_indices: tuple[date, ...],
+    backfill_through: date | None = None,
+) -> tuple[date, ...]:
     if not changed_weather_dates or not available_indices:
         return ()
     first = min(changed_weather_dates)
+    if backfill_through is not None:
+        if backfill_through < first:
+            raise ValueError("backfill-through may not precede the first supplied HRS date")
+        return tuple(
+            first + timedelta(days=offset)
+            for offset in range((backfill_through - first).days + 1)
+        )
     latest = max(available_indices)
     if first > latest:
         return ()
@@ -77,19 +88,41 @@ def retained_versions(entries: list[dict[str, object]]) -> dict[date, int]:
 
 
 def manifest_payload(entries: list[dict[str, object]], revisions: dict[date, int]) -> bytes:
-    updated: list[dict[str, str]] = []
+    updated_by_date: dict[date, int] = {}
     for entry in entries:
         try:
             item = datetime.strptime(str(entry["date"]).replace("_", "-"), "%Y-%m-%d").date()
+            updated_by_date[item] = int(entry["version"])
         except (KeyError, TypeError, ValueError):
             continue
-        version = revisions.get(item, int(entry["version"]))
-        updated.append({"date": item.isoformat(), "version": str(version)})
+    updated_by_date.update(revisions)
+    updated = [
+        {"date": item.isoformat(), "version": str(version)}
+        for item, version in updated_by_date.items()
+    ]
     updated.sort(key=lambda entry: (entry["date"], int(entry["version"])), reverse=True)
     return (json.dumps(
         {"updatedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "tileSets": updated},
         separators=(",", ":"),
     ) + "\n").encode("utf-8")
+
+
+def publishable_reanalysis_dates(
+    affected: tuple[date, ...],
+    retained: dict[date, int],
+    backfill_through: date | None,
+) -> tuple[date, ...]:
+    latest_remote = max(retained) if retained else None
+    return tuple(
+        item
+        for item in affected
+        if item in retained
+        or (
+            backfill_through is not None
+            and latest_remote is not None
+            and latest_remote < item <= backfill_through
+        )
+    )
 
 
 def promote_reanalysis_outputs(
@@ -149,6 +182,11 @@ def main() -> None:
     parser.add_argument("--name", required=True, help="Manual HRS NetCDF path.")
     parser.add_argument("--merge-only", action="store_true", help="Only update the canonical HRS series.")
     parser.add_argument("--no-publish", action="store_true", help="Rebuild local indices without publishing tiles.")
+    parser.add_argument(
+        "--backfill-through",
+        default=None,
+        help="Rebuild a continuous sequence through this date, including missing local/remote dates (YYYY-MM-DD).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate and print the plan without changing files or Supabase.")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--env-file", default=str(ROOT_DIR / "backend" / ".env"))
@@ -165,13 +203,36 @@ def main() -> None:
         raise ValueError("one HRS import may not span multiple calendar years")
     icon = icon_ruc_time_series_path(year)
     validation = validate_hrs(source, icon)
+    backfill_through = (
+        datetime.strptime(args.backfill_through, "%Y-%m-%d").date()
+        if args.backfill_through
+        else None
+    )
+    if backfill_through is not None:
+        first_supplied = min(first_validation.dates)
+        if backfill_through < first_supplied:
+            raise ValueError("backfill-through may not precede the first supplied HRS date")
+        required = {
+            first_supplied + timedelta(days=offset)
+            for offset in range((backfill_through - first_supplied).days + 1)
+        }
+        missing_valid_hrs = sorted(required.difference(validation.valid_dates))
+        if missing_valid_hrs:
+            raise ValueError(
+                "backfill requires complete valid HRS coverage; missing/invalid dates: "
+                + ", ".join(item.isoformat() for item in missing_valid_hrs)
+            )
     active_hrs = hrs_time_series_path(year)
     # All supplied valid dates remain eligible on every run. This deliberately
     # makes recovery possible after a previous tile/publication failure, even
     # when the HRS file had already been merged successfully.
     changed_dates = validation.valid_dates
     index_dir = Path(str(INDEX_OUTPUT_TEMPLATE)).parent
-    affected = affected_index_dates(changed_dates, local_index_dates(index_dir))
+    affected = affected_index_dates(
+        changed_dates,
+        local_index_dates(index_dir),
+        backfill_through=backfill_through,
+    )
     print(
         f"[HRS PLAN] input={source} valid={len(validation.valid_dates)} "
         f"fallback_to_icon={len(validation.fallback_dates)} affected_indices={len(affected)}"
@@ -184,12 +245,31 @@ def main() -> None:
                 env_file = Path(args.env_file)
                 client = SupabaseClient.from_env(env_file)
                 retained = retained_versions(load_remote_tile_sets(client))
-                remote = [item for item in affected if item in retained]
-                print(f"[HRS PLAN] retained_remote_indices={len(remote)}")
+                remote = publishable_reanalysis_dates(affected, retained, backfill_through)
+                print(
+                    f"[HRS PLAN] publishable_indices={len(remote)} "
+                    f"existing={sum(item in retained for item in remote)} "
+                    f"new={sum(item not in retained for item in remote)}"
+                )
             except Exception as exc:
                 print(f"[HRS PLAN] remote manifest not checked: {type(exc).__name__}: {exc}")
         print("[DRY RUN] no local or remote state changed")
         return
+
+    env_file = Path(args.env_file)
+    client: SupabaseClient | None = None
+    if not args.merge_only and not args.no_publish:
+        client = SupabaseClient.from_env(env_file)
+        load_remote_tile_sets(client)
+        cleanup_cmd = [
+            args.python,
+            "-m",
+            "backend.scripts.tiles.01_build_tiles_gdal",
+            "--cleanup-superseded-only",
+            "--env-file",
+            str(env_file),
+        ]
+        run_cmd(cleanup_cmd)
 
     staging_dir = FINAL_METEO_DIR / ".hrs_staging"
     if staging_dir.exists():
@@ -255,60 +335,69 @@ def main() -> None:
         return
 
     os.replace(staging_hrs, active_hrs)
-    env_file = Path(args.env_file)
     if env_file.exists():
         load_dotenv(env_file, override=False)
-    client = SupabaseClient.from_env(env_file)
+    if client is None:
+        client = SupabaseClient.from_env(env_file)
     entries = load_remote_tile_sets(client)
     retained = retained_versions(entries)
-    publish_dates = tuple(item for item in affected if item in retained)
-    revisions = {item: retained[item] + 1 for item in publish_dates}
-    print(f"[HRS PUBLISH] retained_affected={len(publish_dates)}")
-    latest = max(retained) if retained else None
-    if latest is not None and latest in publish_dates:
+    publish_dates = publishable_reanalysis_dates(affected, retained, backfill_through)
+    print(
+        f"[HRS PUBLISH] dates={len(publish_dates)} "
+        f"existing={sum(item in retained for item in publish_dates)} "
+        f"new={sum(item not in retained for item in publish_dates)}"
+    )
+    final_latest = max((*retained.keys(), *publish_dates)) if retained or publish_dates else None
+    if final_latest is not None and final_latest in publish_dates:
         # Validate the exact active index/feature pair before any remote tile
         # pointer can be changed. The real publish below repeats the build and
         # performs its own atomic current.json switch.
-        feature_path = Path(str(INDEX_FEATURES_TEMPLATE).format(date=latest.isoformat()))
+        feature_path = Path(str(INDEX_FEATURES_TEMPLATE).format(date=final_latest.isoformat()))
         run_cmd([
             args.python, "-m", "backend.scripts.publication.publish_index_point",
-            "--index-date", latest.isoformat(), "--features", str(feature_path),
+            "--index-date", final_latest.isoformat(), "--features", str(feature_path),
             "--dry-run",
         ])
     for item in publish_dates:
+        retained = retained_versions(entries)
+        revision = retained.get(item, 0) + 1
         run_cmd([
             args.python, "-m", "backend.scripts.tiles.01_build_tiles_gdal",
-            "--date", item.isoformat(), "--version", str(revisions[item]),
+            "--date", item.isoformat(), "--version", str(revision),
             "--skip-manifest", "--upload-workers", str(args.tiles_workers),
             "--zoom", *[str(value) for value in args.tile_zooms],
             "--env-file", str(env_file),
         ])
-    if publish_dates:
-        if latest is not None and latest in publish_dates:
-            feature_path = Path(str(INDEX_FEATURES_TEMPLATE).format(date=latest.isoformat()))
-            run_cmd([
-                args.python, "-m", "backend.scripts.publication.publish_index_point",
-                "--index-date", latest.isoformat(), "--features", str(feature_path),
-                "--env-file", str(env_file),
-            ])
-            run_cmd([
-                args.python, "-m", "backend.scripts.publication.publish_weather",
-                "--index-date", latest.isoformat(), "--env-file", str(env_file),
-            ])
         client.storage_upload(
-            "tiles", "tile_sets.json", manifest_payload(entries, revisions),
+            "tiles", "tile_sets.json", manifest_payload(entries, {item: revision}),
             content_type="application/json; charset=utf-8", cache_control="0",
         )
-        verified_entries = load_remote_tile_sets(client)
-        verified = retained_versions(verified_entries)
-        if any(verified.get(item) != revisions[item] for item in publish_dates):
-            raise RuntimeError("remote tile_sets.json verification failed after atomic switch")
-        for item in publish_dates:
-            old_prefix = f"{item.isoformat()}_v{retained[item]}"
-            run_cmd([
-                args.python, "-m", "backend.scripts.tiles.01_build_tiles_gdal",
-                "--delete-prefix", old_prefix, "--env-file", str(env_file),
-            ])
+        entries = load_remote_tile_sets(client)
+        verified = retained_versions(entries)
+        if verified.get(item) != revision:
+            raise RuntimeError(
+                f"remote tile_sets.json verification failed for {item}: expected v{revision}"
+            )
+        run_cmd([
+            args.python,
+            "-m",
+            "backend.scripts.tiles.01_build_tiles_gdal",
+            "--cleanup-superseded-only",
+            "--env-file",
+            str(env_file),
+        ])
+
+    if publish_dates and final_latest is not None and final_latest in publish_dates:
+        feature_path = Path(str(INDEX_FEATURES_TEMPLATE).format(date=final_latest.isoformat()))
+        run_cmd([
+            args.python, "-m", "backend.scripts.publication.publish_index_point",
+            "--index-date", final_latest.isoformat(), "--features", str(feature_path),
+            "--env-file", str(env_file),
+        ])
+        run_cmd([
+            args.python, "-m", "backend.scripts.publication.publish_weather",
+            "--index-date", final_latest.isoformat(), "--env-file", str(env_file),
+        ])
     shutil.rmtree(staging_dir)
     print(f"[HRS DONE] merged=true rebuilt={len(affected)} published={len(publish_dates)}")
 

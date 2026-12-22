@@ -1,4 +1,6 @@
 import React from 'react';
+import { ForecastInfo } from '../forecast/ForecastInfo';
+import type { ForecastControl } from '../forecast/useForecast';
 import { Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react-native';
@@ -24,6 +26,9 @@ function monthLabel(date: Date): string {
 
 export function IndexDateCalendarModal(props: {
   visible: boolean;
+  forecastDates?: string[];
+  forecastControl?: ForecastControl;
+  onSelectForecast?: (date: string) => void;
   selectedDate: string;
   allowedTileSets: IndexCalendarTile[];
   allTileSets: IndexCalendarTile[];
@@ -47,7 +52,7 @@ export function IndexDateCalendarModal(props: {
         <TouchableOpacity style={StyleSheet.absoluteFillObject} onPress={props.onClose} accessibilityLabel="Chiudi calendario" />
         <View style={styles.card} accessibilityViewIsModal>
           <View style={styles.titleRow}>
-            <View><Text style={styles.title}>Data indice</Text><Text style={styles.subtitle}>Scegli un giorno disponibile</Text></View>
+            <View style={{ flex: 1, minWidth: 0 }}><Text style={styles.title}>Indice e previsioni</Text><Text style={styles.subtitle}>Scegli un giorno disponibile</Text></View>
             <TouchableOpacity style={styles.iconButton} onPress={props.onClose} accessibilityLabel="Chiudi calendario"><X size={20} color={COLORS.text} /></TouchableOpacity>
           </View>
           <View style={styles.monthRow}>
@@ -58,10 +63,12 @@ export function IndexDateCalendarModal(props: {
           <View style={styles.weekRow}>{['L', 'M', 'M', 'G', 'V', 'S', 'D'].map((label, index) => <Text key={`${label}-${index}`} style={styles.weekday}>{label}</Text>)}</View>
           <View style={styles.grid}>
             {days.map((day) => {
-              const availability = indexCalendarAvailability(day.key, props.allowedTileSets, props.allTileSets);
+              const baseAvailability = indexCalendarAvailability(day.key, props.allowedTileSets, props.allTileSets);
+              const availability = baseAvailability === 'unavailable' && props.forecastDates?.includes(day.key) ? 'forecast' : baseAvailability;
               const selected = normalizeIndexDate(props.selectedDate) === day.key;
               const disabled = availability === 'unavailable';
               const choose = () => {
+                if (availability === 'forecast') { props.onSelectForecast?.(day.key); props.onClose(); return; }
                 if (availability === 'restricted') {
                   props.onClose();
                   props.onRestrictedDate();
@@ -77,12 +84,12 @@ export function IndexDateCalendarModal(props: {
               return (
                 <TouchableOpacity
                   key={day.key}
-                  style={[styles.day, !day.inCurrentMonth && styles.dayMuted, selected && styles.daySelected, availability === 'available' && styles.dayAvailable, availability === 'unavailable' && styles.dayUnavailable]}
+                  style={[styles.day, !day.inCurrentMonth && styles.dayMuted, selected && styles.daySelected, availability === 'available' && styles.dayAvailable, availability === 'forecast' && styles.dayForecast, availability === 'unavailable' && styles.dayUnavailable]}
                   disabled={disabled}
                   onPress={choose}
                   accessibilityRole="button"
                   accessibilityState={{ selected, disabled }}
-                  accessibilityLabel={`${day.date.toLocaleDateString('it-IT')}, ${availability === 'available' ? 'indice disponibile' : availability === 'restricted' ? 'disponibile con accesso completo' : 'indice non disponibile'}`}
+                  accessibilityLabel={`${day.date.toLocaleDateString('it-IT')}, ${availability === 'forecast' ? 'previsione porcini' : availability === 'available' ? 'indice disponibile' : availability === 'restricted' ? 'disponibile con accesso completo' : 'indice non disponibile'}`}
                 >
                   {availability === 'restricted' ? <LinearGradient colors={['#35643c', '#793535']} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.restrictedFill}>{dayContent}</LinearGradient> : dayContent}
                 </TouchableOpacity>
@@ -90,10 +97,17 @@ export function IndexDateCalendarModal(props: {
             })}
           </View>
           <View style={styles.legend}>
-            <View style={styles.legendItem}><View style={[styles.legendSwatch, styles.dayAvailable]} /><Text style={styles.legendText}>Disponibile</Text></View>
+            {!!props.forecastDates?.length && <View style={styles.legendItem}><View style={[styles.legendSwatch, styles.dayForecast]} /><Text style={styles.legendText}>Previsione porcini</Text></View>}
+            <View style={styles.legendItem}><View style={[styles.legendSwatch, styles.dayAvailable]} /><Text style={styles.legendText}>Indice</Text></View>
             <View style={styles.legendItem}><LinearGradient colors={['#35643c', '#793535']} style={styles.legendSwatch} /><Text style={styles.legendText}>Accesso completo</Text></View>
             <View style={styles.legendItem}><View style={[styles.legendSwatch, styles.dayUnavailable]} /><Text style={styles.legendText}>Non disponibile</Text></View>
           </View>
+          {props.forecastControl?.forecast && <ForecastInfo forecast={props.forecastControl.forecast} />}
+          {props.forecastControl && props.forecastControl.status !== 'idle' && props.forecastControl.status !== 'ready' && (
+            <TouchableOpacity onPress={props.forecastControl.retry} accessibilityRole="button" accessibilityLabel="Riprova previsioni" style={{ minHeight: 44, justifyContent: 'center' }}>
+              <Text style={styles.subtitle}>{props.forecastControl.status === 'loading' ? 'Caricamento previsioni…' : 'Previsioni non disponibili. Riprova'}</Text>
+            </TouchableOpacity>
+          )}
         </View>
       </View>
     </Modal>
@@ -113,6 +127,7 @@ const styles = StyleSheet.create({
   weekday: { flex: 1, color: COLORS.muted, fontSize: 10, fontWeight: '900', textAlign: 'center' },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 5 },
   day: { width: '12.45%', aspectRatio: 1, minHeight: 38, overflow: 'hidden', borderRadius: 7, borderWidth: 1, borderColor: 'transparent', alignItems: 'center', justifyContent: 'center' },
+  dayForecast: { backgroundColor: '#244f6f', borderColor: '#69b7f1' },
   dayAvailable: { backgroundColor: COLORS.green, borderColor: '#6db85f' },
   dayUnavailable: { backgroundColor: COLORS.red },
   daySelected: { borderColor: '#eef5ee', borderWidth: 2 },

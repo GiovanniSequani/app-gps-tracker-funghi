@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -225,6 +226,19 @@ def index_data_publication_command(py: str, date: str, env_file: str | None) -> 
     return command
 
 
+def index_history_publication_command(py: str, date: str, env_file: str | None) -> list[str]:
+    command = [
+        py,
+        "-m",
+        "backend.scripts.publication.publish_index_history",
+        "--index-date",
+        date,
+    ]
+    if env_file:
+        command.extend(["--env-file", env_file])
+    return command
+
+
 def is_fully_published(date: str) -> bool:
     return index_path_for(date).exists() and tiles_root_for(date).exists()
 
@@ -305,8 +319,98 @@ def publishable_unpublished_dates_until(
     ]
 
 
+
+STATE_PATH = ROOT_DIR / "backend" / "outputs" / "publication" / "daily_pipeline_state.json"
+
+
+def publication_tasks(args, dates: list[str], *, public_only: bool = False) -> list[dict]:
+    tasks = []
+    def add(stage, date, module, extra):
+        command = [args.python, "-m", module, *extra]
+        if stage != "index" and args.env_file:
+            command.extend(["--env-file", args.env_file])
+        tasks.append({"stage": stage, "date": date, "command": command})
+
+    if dates and not public_only and not args.skip_tiles:
+        add("preflight", dates[0], "backend.scripts.tiles.01_build_tiles_gdal", ["--preflight-only"])
+    for date in dates:
+        if not public_only:
+            add("index", date, "backend.scripts.index.run_index_pipeline", ["--date", date])
+            if not args.skip_tiles:
+                extra = ["--date", date, "--upload-workers", str(args.tiles_workers),
+                         "--zoom", *map(str, args.tile_zooms)]
+                if args.upload_only_tiles:
+                    extra.append("--upload-only")
+                add("tiles", date, "backend.scripts.tiles.01_build_tiles_gdal", extra)
+        if args.skip_tiles:
+            continue
+        if not args.skip_index_data_publication:
+            add("index-data", date, "backend.scripts.publication.publish_index_point", ["--index-date", date])
+        if not args.skip_weather_publication:
+            add("weather", date, "backend.scripts.publication.publish_weather", ["--index-date", date])
+    if dates and not args.skip_tiles and not args.skip_index_history_publication:
+        add("index-history", max(dates), "backend.scripts.publication.publish_index_history",
+            ["--index-date", max(dates)])
+    if not args.skip_tiles and not args.skip_tile_cleanup:
+        add("cleanup", "-", "backend.scripts.tiles.01_build_tiles_gdal", ["--cleanup-superseded-only"])
+        add("cleanup", "-", "backend.scripts.tiles.01_build_tiles_gdal",
+            ["--cleanup-only", "--retention-days", str(args.tile_retention_days)])
+    return tasks
+
+
+def disabled_publication_stages(args) -> set[str]:
+    disabled = set()
+    if args.skip_tiles:
+        disabled.update(("preflight", "tiles", "index-data", "weather", "index-history", "cleanup"))
+    for flag, stage in (("skip_index_data_publication", "index-data"),
+                        ("skip_weather_publication", "weather"),
+                        ("skip_index_history_publication", "index-history"),
+                        ("skip_tile_cleanup", "cleanup")):
+        if getattr(args, flag):
+            disabled.add(stage)
+    return disabled
+
+
+def reconcile_legacy_publication(args, journal) -> None:
+    """Once on upgrade, recover the last pre-journal day using the exact manifest."""
+    if journal.state.get("reconciled") or args.skip_tiles:
+        return
+    latest = latest_fully_published_date()
+    if latest:
+        from backend.src.publication.supabase import SupabaseClient, latest_tile_index_date
+        client = SupabaseClient.from_env(Path(args.env_file))
+        remote = latest_tile_index_date(client)
+        target = max(latest, remote)
+        if not index_path_for(target).exists():
+            raise RuntimeError("Latest remote index has no local NetCDF for publication recovery")
+        print(f"[PUBLICATION RECOVERY] one-time reconciliation date={target}", flush=True)
+        tasks = publication_tasks(args, [target], public_only=remote >= latest)
+        if remote >= latest:
+            completed = set()
+            for stage in ("index-data", "index-history"):
+                if not any(t["stage"] == stage for t in tasks):
+                    continue
+                payload = client.storage_get(stage, "current.json")
+                current = json.loads(payload) if payload else {}
+                if str(current.get("index_date", "")) >= target:
+                    completed.add(stage)
+            if any(t["stage"] == "weather" for t in tasks):
+                rows = client.rest_select("public_weather_datasets", params={
+                    "select": "index_date", "status": "eq.current", "limit": "1",
+                })
+                if rows and str(rows[0]["index_date"]) >= target:
+                    completed.add("weather")
+            tasks = [t for t in tasks if t["stage"] not in completed]
+        journal.plan(tasks)
+        journal.run(run_cmd, disabled_publication_stages(args))
+    journal.state["reconciled"] = True
+    journal.plan([])
+
 def main() -> None:
-    run_logged_main("daily_fungus_pipeline", _main)
+    from backend.src.forecast.publish import local_lock
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with local_lock(STATE_PATH.with_suffix(".lock")):
+        run_logged_main("daily_fungus_pipeline", _main)
 
 
 def _main() -> None:
@@ -335,6 +439,11 @@ def _main() -> None:
         action="store_true",
         help="Do not publish exact point scores and compact porcini diagnostics.",
     )
+    parser.add_argument(
+        "--skip-index-history-publication",
+        action="store_true",
+        help="Do not publish exact point score history from D-27 through D.",
+    )
     parser.add_argument("--tiles-workers", type=int, default=12)
     parser.add_argument("--tile-zooms", nargs="+", type=int, default=[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
     parser.add_argument("--tile-retention-days", type=int, default=30)
@@ -345,7 +454,12 @@ def _main() -> None:
         help="Env file passed to tile upload script.",
     )
     args = parser.parse_args()
-    publication_errors: list[str] = []
+    from backend.src.publication.recovery import PublicationJournal
+    journal = PublicationJournal(STATE_PATH)
+    if journal.state["tasks"]:
+        print(f"[PUBLICATION RECOVERY] pending_steps={len(journal.state['tasks'])}", flush=True)
+        journal.run(run_cmd, disabled_publication_stages(args))
+    reconcile_legacy_publication(args, journal)
 
     if not args.skip_meteo:
         meteo_bat = Path(args.meteo_bat)
@@ -388,76 +502,6 @@ def _main() -> None:
         f"weather_series={weather_series.name} force={args.force}"
     )
 
-    def run_tile_cleanup() -> None:
-        if args.skip_tiles or args.skip_tile_cleanup:
-            return
-        cleanup_cmd = [
-            py,
-            "-m",
-            "backend.scripts.tiles.01_build_tiles_gdal",
-            "--cleanup-only",
-            "--retention-days",
-            str(args.tile_retention_days),
-        ]
-        if args.env_file:
-            cleanup_cmd.extend(["--env-file", args.env_file])
-        run_cmd(cleanup_cmd)
-
-    def publish_date(date: str) -> None:
-        run_cmd([py, "-m", "backend.scripts.index.run_index_pipeline", "--date", date])
-
-        if not args.skip_tiles:
-            tiles_cmd = [
-                py,
-                "-m",
-                "backend.scripts.tiles.01_build_tiles_gdal",
-                "--date",
-                date,
-                "--upload-workers",
-                str(args.tiles_workers),
-                "--zoom",
-                *[str(z) for z in args.tile_zooms],
-            ]
-            if args.upload_only_tiles:
-                tiles_cmd.append("--upload-only")
-            if args.env_file:
-                tiles_cmd.extend(["--env-file", args.env_file])
-            run_cmd(tiles_cmd)
-
-        if not args.skip_index_data_publication:
-            index_data_cmd = index_data_publication_command(py, date, args.env_file)
-            try:
-                run_cmd(index_data_cmd)
-            except Exception as exc:
-                message = f"index-data {date}: {type(exc).__name__}: {exc}"
-                publication_errors.append(message)
-                print(
-                    f"[PUBLIC INDEX DATA ERROR] {message}. "
-                    "The previous current point dataset remains unchanged.",
-                    flush=True,
-                )
-
-        if not args.skip_weather_publication:
-            weather_cmd = [
-                py,
-                "-m",
-                "backend.scripts.publication.publish_weather",
-                "--index-date",
-                date,
-            ]
-            if args.env_file:
-                weather_cmd.extend(["--env-file", args.env_file])
-            try:
-                run_cmd(weather_cmd)
-            except Exception as exc:
-                message = f"weather {date}: {type(exc).__name__}: {exc}"
-                publication_errors.append(message)
-                print(
-                    f"[PUBLIC WEATHER ERROR] {message}. "
-                    "The previous current weather version remains unchanged.",
-                    flush=True,
-                )
-
     if args.date:
         publish_dates = [pipeline_date] if args.force or not is_fully_published(pipeline_date) else []
     else:
@@ -476,42 +520,15 @@ def _main() -> None:
 
     publish_dates = sorted(set(publish_dates))
 
-    if not publish_dates:
-        if args.date:
-            print("[SKIP] Requested day was already published: index NetCDF and tile root are both present.")
-        elif not should_publish:
-            print(f"[SKIP] Rolling meteo is complete but not publishable yet: {rolling_gate_reason}.")
-        else:
-            print("[SKIP] No unpublished complete day found.")
-        run_tile_cleanup()
-        print_meteo_recent_coverage(weather_series)
-        return
-
-    if not args.date and not should_publish and publish_dates:
-        print(f"[SKIP] Rolling meteo is complete but still waiting: {rolling_gate_reason}.")
-        print(f"[BACKFILL] Publishing eligible historic day(s): {publish_dates}")
-    else:
+    if publish_dates:
         print(f"[PUBLISH] Publishing day(s): {publish_dates}")
-
-    for date in publish_dates:
-        publish_date(date)
-
-    if args.skip_tiles:
-        print_meteo_recent_coverage(weather_series)
-        if publication_errors:
-            raise RuntimeError(
-                "Public data publication failed: "
-                + "; ".join(publication_errors)
-            )
-        print("\nDone")
-        return
-    run_tile_cleanup()
+    else:
+        print("[SKIP] No new publishable day; pending publications already recovered.")
+    tasks = publication_tasks(args, publish_dates)
+    # Persist the entire batch before preflight, index generation or any upload.
+    journal.plan(tasks)
+    journal.run(run_cmd, disabled_publication_stages(args))
     print_meteo_recent_coverage(weather_series)
-    if publication_errors:
-        raise RuntimeError(
-            "Public data publication failed after index/tile publication and tile cleanup: "
-            + "; ".join(publication_errors)
-        )
     print("\nDone")
 
 

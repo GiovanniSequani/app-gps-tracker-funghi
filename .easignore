@@ -19,6 +19,10 @@ mobile/*.tsbuildinfo
 mobile/android/
 mobile/ios/
 mobile/.kotlin/
+mobile/.playwright-cli/
+mobile/src/forecast/__tests__/preview/
+mobile/store-assets/
+mobile/sha-256_*.txt
 
 # Local configuration, credentials, and debug files
 mobile/.env

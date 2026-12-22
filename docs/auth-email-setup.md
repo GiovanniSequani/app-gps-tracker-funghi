@@ -171,27 +171,12 @@ la home pubblica. Il `RedirectTo` dell'email resta invece la callback esatta
 `/auth/confirm` o `/auth/recovery`, perche la verifica deve avvenire prima del
 ritorno alla mappa.
 
-## Audit backend senza esporre segreti
+## Verifica configurazione
 
-Il controllo pubblico usa la chiave gia presente nel backend:
-
-```powershell
-python -m backend.scripts.supabase.audit_auth_email_setup
-```
-
-Per controllare anche Site URL, redirect e SMTP, creare temporaneamente un
-Personal Access Token Supabase, impostarlo soltanto nella sessione PowerShell e
-revocarlo appena finito:
-
-```powershell
-$authAuditCredential = Get-Credential -UserName token -Message "Supabase access token"
-$env:SUPABASE_ACCESS_TOKEN = $authAuditCredential.GetNetworkCredential().Password
-python -m backend.scripts.supabase.audit_auth_email_setup --require-management
-Remove-Item Env:SUPABASE_ACCESS_TOKEN
-Remove-Variable authAuditCredential
-```
-
-Lo script non legge né stampa la password SMTP, token o destinatari.
+Nel dashboard Supabase, controllare che il provider email e la conferma email
+siano attivi, che il Site URL e i redirect coincidano con quelli sopra e che il
+server SMTP personalizzato sia configurato. Completare il controllo con i
+flussi di registrazione e recupero elencati di seguito.
 
 ## Collaudo reale richiesto prima di `DONE`
 

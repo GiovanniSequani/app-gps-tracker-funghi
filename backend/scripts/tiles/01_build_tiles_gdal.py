@@ -413,6 +413,16 @@ def load_remote_manifest_tile_sets() -> list[dict[str, object]]:
     return parse_manifest_tile_sets(fetch_public_text_object(MANIFEST_OBJECT))
 
 
+def require_remote_manifest_tile_sets() -> list[dict[str, object]]:
+    raw = fetch_public_text_object(MANIFEST_OBJECT)
+    if raw is None:
+        raise RuntimeError(f"remote {SUPABASE_BUCKET}/{MANIFEST_OBJECT} is unavailable")
+    tile_sets = parse_manifest_tile_sets(raw)
+    if not tile_sets:
+        raise RuntimeError(f"remote {SUPABASE_BUCKET}/{MANIFEST_OBJECT} has no valid tile sets")
+    return tile_sets
+
+
 def build_tile_sets_manifest(tile_dir: Path, retention_days: int | None = None) -> str:
     tile_sets = []
     cutoff = None
@@ -544,6 +554,154 @@ def list_remote_tile_sets_from_root() -> list[dict[str, object]]:
     return load_remote_manifest_tile_sets()
 
 
+def list_actual_remote_tile_sets() -> list[dict[str, object]]:
+    """Discover only first-level tile-set prefixes; never recurse through the bucket."""
+
+    parsed: list[dict[str, object]] = []
+    for item in list_storage_prefix(""):
+        name = item.get("name")
+        if isinstance(name, str) and (tile_set := parse_tile_set_dir_name(name)) is not None:
+            parsed.append(tile_set)
+    parsed.sort(key=tile_set_sort_key, reverse=True)
+    return parsed
+
+
+def storage_prefix_has_objects(prefix: str) -> bool:
+    """Check one exact known prefix without scanning or paginating the bucket."""
+
+    url = f"{SUPABASE_URL}/storage/v1/object/list/{SUPABASE_BUCKET}"
+    payload = {"prefix": prefix.strip("/"), "limit": 1, "offset": 0}
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            resp = requests.post(url, headers=supabase_headers(), json=payload, timeout=30)
+            if resp.status_code == 200:
+                page = resp.json()
+                if not isinstance(page, list):
+                    raise RuntimeError(
+                        f"Known-prefix probe returned unexpected payload: {type(page).__name__}"
+                    )
+                return bool(page)
+            last_error = f"HTTP {resp.status_code}: {resp.text[:500]}"
+        except (requests.RequestException, ValueError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+        if attempt < 3:
+            delay = min(5.0, float(attempt)) + random.uniform(0.0, 0.5)
+            print(
+                f"[TILE CLEANUP] prefix probe retry {attempt}/3 prefix='{prefix}': "
+                f"{last_error} | retry in {delay:.1f}s",
+                flush=True,
+            )
+            time.sleep(delay)
+    raise RuntimeError(f"Known-prefix probe failed for '{prefix}': {last_error}")
+
+
+def discover_remote_tile_sets_from_local(tile_dir: Path) -> list[dict[str, object]]:
+    """Probe only deterministic local tile-set prefixes; never list the bucket root."""
+
+    candidates = sorted(
+        (
+            parsed
+            for path in tile_dir.iterdir()
+            if path.is_dir() and (parsed := parse_tile_set_dir_name(path.name)) is not None
+        ),
+        key=tile_set_sort_key,
+        reverse=True,
+    )
+    return [item for item in candidates if storage_prefix_has_objects(str(item["name"]))]
+
+
+def select_superseded_tile_sets(
+    manifest_tile_sets: list[dict[str, object]],
+    actual_tile_sets: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Return non-current versions only for dates having multiple actual prefixes."""
+
+    current_by_date = {str(item["date"]).replace("_", "-"): item for item in manifest_tile_sets}
+    actual_by_date: dict[str, list[dict[str, object]]] = {}
+    for item in actual_tile_sets:
+        actual_by_date.setdefault(str(item["date"]).replace("_", "-"), []).append(item)
+
+    superseded: list[dict[str, object]] = []
+    for item_date, versions in sorted(actual_by_date.items()):
+        if len(versions) <= 1:
+            continue
+        current = current_by_date.get(item_date)
+        if current is None:
+            # A retention run may already have removed the date from the public
+            # manifest while leaving immutable versions behind. HRS revisions
+            # always increment the version, so retain the newest and remove
+            # only its older duplicates.
+            current = max(versions, key=tile_set_sort_key)
+        current_name = str(current["name"])
+        names = {str(item["name"]) for item in versions}
+        if current_name not in names:
+            raise RuntimeError(
+                f"manifest active tile set {current_name} is absent from remote root; cleanup refused"
+            )
+        superseded.extend(item for item in versions if str(item["name"]) != current_name)
+    return sorted(superseded, key=tile_set_sort_key)
+
+
+def local_tile_object_paths(tile_dir: Path, prefix: str) -> tuple[list[str], int]:
+    local_root = tile_dir / prefix
+    if not local_root.is_dir():
+        raise RuntimeError(f"local tile inventory is missing for superseded prefix {prefix}")
+
+    paths: list[str] = []
+    total_bytes = 0
+    for species in DEFAULT_SPECIES:
+        species_root = local_root / species
+        species_files = sorted(iter_png_files(species_root))
+        if not species_files:
+            raise RuntimeError(f"local tile inventory is incomplete for {prefix}/{species}")
+        for path in species_files:
+            paths.append(f"{prefix}/{path.relative_to(local_root).as_posix()}")
+            total_bytes += path.stat().st_size
+    return paths, total_bytes
+
+
+def cleanup_superseded_tile_sets(tile_dir: Path, dry_run: bool) -> list[str]:
+    """Delete only non-manifest versions using deterministic local object paths."""
+
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError("Supabase config missing; cannot clean superseded tiles")
+    manifest_tile_sets = require_remote_manifest_tile_sets()
+    actual_tile_sets = discover_remote_tile_sets_from_local(tile_dir)
+    superseded = select_superseded_tile_sets(manifest_tile_sets, actual_tile_sets)
+    print(
+        f"[TILE SUPERSEDED] manifest={len(manifest_tile_sets)} "
+        f"remote_prefixes={len(actual_tile_sets)} superseded={len(superseded)}"
+    )
+
+    removed: list[str] = []
+    for item in superseded:
+        prefix = str(item["name"])
+        paths, total_bytes = local_tile_object_paths(tile_dir, prefix)
+        print(
+            f"[TILE SUPERSEDED] prefix={prefix} objects={len(paths)} "
+            f"local_mib={total_bytes / (1024 * 1024):.1f}"
+        )
+        if not dry_run:
+            delete_storage_objects(paths)
+        removed.append(prefix)
+
+    if dry_run:
+        print("[TILE SUPERSEDED] dry run: no remote objects deleted")
+        return removed
+
+    remaining = {
+        prefix
+        for prefix in removed
+        if storage_prefix_has_objects(prefix)
+    }
+    failed = sorted(prefix for prefix in removed if prefix in remaining)
+    if failed:
+        raise RuntimeError(f"superseded tile prefixes still exist after cleanup: {failed}")
+    print(f"[TILE SUPERSEDED] verified_removed={len(removed)}")
+    return removed
+
+
 def delete_storage_objects(paths: list[str], batch_size: int = 1000) -> int:
     if not paths:
         return 0
@@ -551,9 +709,33 @@ def delete_storage_objects(paths: list[str], batch_size: int = 1000) -> int:
     deleted = 0
     for start in range(0, len(paths), batch_size):
         batch = paths[start:start + batch_size]
-        resp = requests.delete(url, headers=supabase_headers(), json={"prefixes": batch}, timeout=120)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Delete objects HTTP {resp.status_code}: {resp.text[:500]}")
+        last_error = None
+        for attempt in range(1, 7):
+            try:
+                resp = requests.delete(
+                    url,
+                    headers=supabase_headers(),
+                    json={"prefixes": batch},
+                    timeout=120,
+                )
+                if resp.status_code == 200:
+                    last_error = None
+                    break
+                last_error = f"HTTP {resp.status_code}: {resp.text[:500]}"
+                if resp.status_code not in UPLOAD_RETRYABLE_STATUS_CODES:
+                    raise RuntimeError(f"Delete objects {last_error}")
+            except requests.RequestException as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+            if attempt < 6:
+                delay = min(30.0, 2.0 * attempt) + random.uniform(0.0, 1.0)
+                print(
+                    f"[TILE CLEANUP] delete retry {attempt}/6 batch={start // batch_size + 1}: "
+                    f"{last_error} | retry in {delay:.1f}s",
+                    flush=True,
+                )
+                time.sleep(delay)
+        if last_error is not None:
+            raise RuntimeError(f"Delete objects failed after retries: {last_error}")
         deleted += len(batch)
         print(f"[TILE CLEANUP] deleted {deleted}/{len(paths)} objects", flush=True)
     return deleted
@@ -571,27 +753,38 @@ def delete_known_tile_set(prefix: str, dry_run: bool) -> int:
     return delete_storage_objects(files)
 
 
-def cleanup_remote_tile_sets(retention_days: int, dry_run: bool) -> list[str]:
+def cleanup_remote_tile_sets(
+    retention_days: int, dry_run: bool, tile_dir: Path = OUT_TILES_DIR,
+) -> list[str]:
     if retention_days <= 0:
         print("[TILE CLEANUP] skipped: retention_days <= 0")
         return []
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise RuntimeError("Supabase config missing; cannot clean remote tiles")
 
-    tile_sets = list_remote_tile_sets_from_root()
-    if not tile_sets:
-        print("[TILE CLEANUP] No valid remote tile set directories; nothing to delete")
-        if not dry_run:
-            upload_manifest_from_tile_sets([])
-        return []
-
+    # Publication may already have pruned old dates from the manifest. Probe
+    # known local prefixes as well, otherwise their last version leaks forever.
+    tile_sets = require_remote_manifest_tile_sets()
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
-    expired = [item for item in tile_sets if tile_set_datetime(item) < cutoff]
-    kept = [item for item in tile_sets if item not in expired]
+    candidates = {str(item["name"]): item for item in tile_sets}
+    if tile_dir.is_dir():
+        for path in tile_dir.iterdir():
+            item = parse_tile_set_dir_name(path.name) if path.is_dir() else None
+            if (item is not None and tile_set_datetime(item) < cutoff
+                    and str(item["name"]) not in candidates
+                    and storage_prefix_has_objects(str(item["name"]))):
+                candidates[str(item["name"])] = item
+    expired = sorted(
+        (item for item in candidates.values() if tile_set_datetime(item) < cutoff),
+        key=tile_set_sort_key,
+    )
+    kept = [item for item in tile_sets if tile_set_datetime(item) >= cutoff]
+    manifest_names = {str(item["name"]) for item in tile_sets}
 
     print(
         f"[TILE CLEANUP] retention={retention_days} days | "
-        f"remote_dirs={len(tile_sets)} kept={len(kept)} expired={len(expired)}"
+        f"manifest={len(tile_sets)} kept={len(kept)} expired={len(expired)} "
+        f"orphan_expired={sum(str(item['name']) not in manifest_names for item in expired)}"
     )
 
     removed: list[str] = []
@@ -601,10 +794,20 @@ def cleanup_remote_tile_sets(retention_days: int, dry_run: bool) -> list[str]:
         if dry_run:
             removed.append(prefix)
             continue
-        files = list_storage_files_recursive(prefix)
-        print(f"[TILE CLEANUP] {prefix}: remote files={len(files)}")
+        # Prefer the deterministic local inventory. Only a missing/incomplete
+        # inventory or residual objects requires listing inside this exact prefix.
+        try:
+            files, _ = local_tile_object_paths(tile_dir, prefix)
+        except RuntimeError:
+            files = list_storage_files_recursive(prefix)
+        print(f"[TILE CLEANUP] {prefix}: objects={len(files)}")
         if files:
             delete_storage_objects(files)
+        if storage_prefix_has_objects(prefix):
+            residual = list_storage_files_recursive(prefix)
+            delete_storage_objects(residual)
+            if storage_prefix_has_objects(prefix):
+                raise RuntimeError(f"expired tile prefix still exists after cleanup: {prefix}")
         removed.append(prefix)
 
     if not dry_run:
@@ -836,6 +1039,12 @@ def main() -> None:
     )
     parser.add_argument("--manifest-only", action="store_true", help="Only rebuild and upload tile_sets.json from local tile directories.")
     parser.add_argument("--skip-manifest", action="store_true", help="Upload tiles but leave remote tile_sets.json unchanged.")
+    parser.add_argument("--preflight-only", action="store_true", help="Verify Supabase tile manifest access without changing remote state.")
+    parser.add_argument(
+        "--cleanup-superseded-only",
+        action="store_true",
+        help="Delete only non-current duplicate tile versions using the local tile inventory.",
+    )
     parser.add_argument("--cleanup-only", action="store_true", help="Only delete remote tile sets older than the retention window and update tile_sets.json.")
     parser.add_argument("--delete-prefix", default=None, help="Delete one exact known tile-set prefix without discovery or manifest changes.")
     parser.add_argument("--retention-days", type=int, default=DEFAULT_TILE_RETENTION_DAYS)
@@ -848,6 +1057,18 @@ def main() -> None:
     geojson_dir = Path(args.geojson_dir)
     work_dir = Path(args.work_dir)
     tile_dir = Path(args.tile_dir)
+
+    if args.preflight_only:
+        if not SUPABASE_URL or not SUPABASE_KEY:
+            raise RuntimeError("Supabase config missing; tile publication preflight failed")
+        tile_sets = require_remote_manifest_tile_sets()
+        print(f"[SUPABASE PREFLIGHT] ok manifest_tile_sets={len(tile_sets)}")
+        return
+
+    if args.cleanup_superseded_only:
+        removed = cleanup_superseded_tile_sets(tile_dir, dry_run=args.dry_run)
+        print(f"\nDone. Removed superseded tile sets: {removed}")
+        return
 
     if args.delete_prefix:
         deleted = delete_known_tile_set(args.delete_prefix, args.dry_run)
@@ -864,7 +1085,7 @@ def main() -> None:
                 dry_run=args.dry_run,
             )
         else:
-            removed = cleanup_remote_tile_sets(args.retention_days, dry_run=args.dry_run)
+            removed = cleanup_remote_tile_sets(args.retention_days, dry_run=args.dry_run, tile_dir=tile_dir)
         print(f"\nDone. Removed tile sets: {removed}")
         return
 

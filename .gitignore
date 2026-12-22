@@ -31,6 +31,12 @@
 /icon_d2/
 /legacy-funghi-index/
 
+# Local release and verification artifacts
+/mobile/.playwright-cli/
+/mobile/src/forecast/__tests__/preview/
+/mobile/store-assets/
+/mobile/sha-256_*.txt
+
 # Local environment files
 AGENTS.md
 **/.env

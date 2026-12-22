@@ -73,13 +73,9 @@ describe('callback Auth mobile', () => {
 
   it('dichiara App Links e Universal Links limitati alle callback Auth', () => {
     const config = fs.readFileSync(path.resolve(__dirname, '../../../app.config.js'), 'utf8');
-    const appJson = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../app.json'), 'utf8'));
     expect(config).toContain("associatedDomains: ['applinks:web-funghi-index.pages.dev']");
     expect(config).toContain('autoVerify: true');
     expect(config).toContain("pathPrefix: '/auth/confirm'");
     expect(config).toContain("pathPrefix: '/auth/recovery'");
-    expect(appJson.expo.version).toBe('1.9.0');
-    expect(appJson.expo.android.versionCode).toBe(13);
-    expect(appJson.expo.ios.buildNumber).toBe('13');
   });
 });

@@ -5,11 +5,13 @@ import importlib
 from pathlib import Path
 
 import numpy as np
+import pytest
 import xarray as xr
 
 from backend.scripts.meteo.run_hrs_reanalysis import affected_index_dates
 from backend.scripts.meteo.run_hrs_reanalysis import (
     manifest_payload,
+    publishable_reanalysis_dates,
     promote_reanalysis_outputs,
     retained_versions,
 )
@@ -24,9 +26,10 @@ from backend.src.meteo.time_series import (
     validate_hrs,
 )
 
-build_manifest_json = importlib.import_module(
-    "backend.scripts.tiles.01_build_tiles_gdal"
-).build_manifest_json
+tiles_module = importlib.import_module("backend.scripts.tiles.01_build_tiles_gdal")
+build_manifest_json = tiles_module.build_manifest_json
+local_tile_object_paths = tiles_module.local_tile_object_paths
+select_superseded_tile_sets = tiles_module.select_superseded_tile_sets
 
 
 def canonical_dataset(dates: list[str], value: float = 1.0) -> xr.Dataset:
@@ -169,6 +172,17 @@ def test_reanalysis_continues_through_latest_index_for_recovery() -> None:
     assert affected_index_dates((date(2026, 6, 4),), available) == available[3:]
 
 
+def test_reanalysis_backfill_creates_missing_dates_through_explicit_target() -> None:
+    available = tuple(date(2026, 8, day) for day in range(7, 20))
+    affected = affected_index_dates(
+        tuple(date(2026, 8, day) for day in range(13, 22)),
+        available,
+        backfill_through=date(2026, 8, 21),
+    )
+
+    assert affected == tuple(date(2026, 8, day) for day in range(13, 22))
+
+
 def test_reanalysis_publishes_only_manifest_dates_with_new_revision() -> None:
     entries = [
         {"date": "2026-06-03", "version": "1"},
@@ -181,6 +195,27 @@ def test_reanalysis_publishes_only_manifest_dates_with_new_revision() -> None:
     payload = manifest_payload(entries, {date(2026, 6, 5): 3}).decode("utf-8")
     assert '"date":"2026-06-05","version":"3"' in payload
     assert "2026-06-04" not in payload
+
+
+def test_reanalysis_backfill_publishes_retained_and_newer_missing_dates() -> None:
+    retained = {
+        date(2026, 8, 17): 1,
+        date(2026, 8, 18): 1,
+    }
+    affected = tuple(date(2026, 8, day) for day in range(13, 22))
+
+    publishable = publishable_reanalysis_dates(
+        affected,
+        retained,
+        backfill_through=date(2026, 8, 21),
+    )
+
+    assert publishable == tuple(date(2026, 8, day) for day in range(17, 22))
+    payload = manifest_payload(
+        [{"date": "2026-08-18", "version": "1"}],
+        {date(2026, 8, 19): 1},
+    ).decode("utf-8")
+    assert '"date":"2026-08-19","version":"1"' in payload
 
 
 def test_reanalysis_promotes_matching_features_with_indices(tmp_path: Path) -> None:
@@ -219,3 +254,125 @@ def test_tile_manifest_keeps_only_newest_version_per_date() -> None:
     ])
     assert raw.count('"date":"2026-06-05"') == 1
     assert '"version":"2"' in raw
+
+
+def test_superseded_cleanup_keeps_single_and_manifest_active_versions() -> None:
+    manifest = [
+        tiles_module.parse_tile_set_dir_name("2026-08-11_v2"),
+        tiles_module.parse_tile_set_dir_name("2026-08-12_v1"),
+    ]
+    actual = [
+        tiles_module.parse_tile_set_dir_name("2026-08-11_v1"),
+        tiles_module.parse_tile_set_dir_name("2026-08-11_v2"),
+        tiles_module.parse_tile_set_dir_name("2026-08-12_v1"),
+    ]
+
+    superseded = select_superseded_tile_sets(manifest, actual)
+
+    assert [item["name"] for item in superseded] == ["2026-08-11_v1"]
+
+
+def test_superseded_cleanup_refuses_when_manifest_active_is_missing() -> None:
+    manifest = [tiles_module.parse_tile_set_dir_name("2026-08-11_v3")]
+    actual = [
+        tiles_module.parse_tile_set_dir_name("2026-08-11_v1"),
+        tiles_module.parse_tile_set_dir_name("2026-08-11_v2"),
+    ]
+
+    with pytest.raises(RuntimeError, match="absent from remote root"):
+        select_superseded_tile_sets(manifest, actual)
+
+
+def test_superseded_cleanup_keeps_newest_when_retention_removed_manifest_date() -> None:
+    actual = [
+        tiles_module.parse_tile_set_dir_name("2026-07-15_v1"),
+        tiles_module.parse_tile_set_dir_name("2026-07-15_v2"),
+    ]
+
+    superseded = select_superseded_tile_sets([], actual)
+
+    assert [item["name"] for item in superseded] == ["2026-07-15_v1"]
+
+
+def test_superseded_cleanup_uses_complete_local_deterministic_inventory(tmp_path: Path) -> None:
+    prefix = "2026-08-11_v1"
+    for species, payload in (("porcini", b"a"), ("finferli", b"bc")):
+        path = tmp_path / prefix / species / "3" / "4" / "2.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+
+    paths, total_bytes = local_tile_object_paths(tmp_path, prefix)
+
+    assert paths == [
+        f"{prefix}/porcini/3/4/2.png",
+        f"{prefix}/finferli/3/4/2.png",
+    ]
+    assert total_bytes == 3
+
+
+def test_superseded_cleanup_deletes_only_local_inventory_and_verifies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = "2026-08-11_v1"
+    active = "2026-08-11_v2"
+    for species in ("porcini", "finferli"):
+        path = tmp_path / stale / species / "3" / "4" / "2.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"tile")
+
+    manifest = [tiles_module.parse_tile_set_dir_name(active)]
+    inventory = [
+        tiles_module.parse_tile_set_dir_name(stale),
+        tiles_module.parse_tile_set_dir_name(active),
+    ]
+    deleted: list[str] = []
+    monkeypatch.setattr(tiles_module, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(tiles_module, "SUPABASE_KEY", "test-key")
+    monkeypatch.setattr(tiles_module, "require_remote_manifest_tile_sets", lambda: manifest)
+    monkeypatch.setattr(tiles_module, "discover_remote_tile_sets_from_local", lambda _path: inventory)
+    monkeypatch.setattr(tiles_module, "storage_prefix_has_objects", lambda _prefix: False)
+    monkeypatch.setattr(tiles_module, "delete_storage_objects", lambda paths: deleted.extend(paths))
+
+    removed = tiles_module.cleanup_superseded_tile_sets(tmp_path, dry_run=False)
+
+    assert removed == [stale]
+    assert deleted == [
+        f"{stale}/porcini/3/4/2.png",
+        f"{stale}/finferli/3/4/2.png",
+    ]
+
+
+def test_superseded_cleanup_dry_run_does_not_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = "2026-08-11_v1"
+    active = "2026-08-11_v2"
+    for species in ("porcini", "finferli"):
+        path = tmp_path / stale / species / "3" / "4" / "2.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"tile")
+
+    monkeypatch.setattr(tiles_module, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(tiles_module, "SUPABASE_KEY", "test-key")
+    monkeypatch.setattr(
+        tiles_module,
+        "require_remote_manifest_tile_sets",
+        lambda: [tiles_module.parse_tile_set_dir_name(active)],
+    )
+    monkeypatch.setattr(
+        tiles_module,
+        "discover_remote_tile_sets_from_local",
+        lambda _path: [
+            tiles_module.parse_tile_set_dir_name(stale),
+            tiles_module.parse_tile_set_dir_name(active),
+        ],
+    )
+    monkeypatch.setattr(
+        tiles_module,
+        "delete_storage_objects",
+        lambda paths: pytest.fail(f"dry run attempted deletion: {paths}"),
+    )
+
+    assert tiles_module.cleanup_superseded_tile_sets(tmp_path, dry_run=True) == [stale]

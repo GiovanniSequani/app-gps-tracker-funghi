@@ -1,11 +1,12 @@
 import React from 'react';
+import { buildIndexTimeline } from '../forecast/chartData';
+import type { ForecastPoint } from '../forecast/types';
 import { Animated, PanResponder, StyleSheet, Text, View } from 'react-native';
 import { LineChart, type lineDataItem } from 'react-native-gifted-charts';
 import { GIFTED_CHART_TOP_INSET, lineChartX } from '../point-details/chartGeometry';
 import { formatItalianDate } from '../point-details/labels';
 import { indexHistoryIndexForX, indexHistoryTickIndices } from './chartGeometry';
 import type {
-  IndexHistoryForecastDay,
   IndexHistoryPointData,
 } from './types';
 
@@ -26,7 +27,6 @@ const CHART_HEIGHT = 150;
 const Y_AXIS_LABEL_WIDTH = 38;
 const MAX_CONTENT_WIDTH = 720;
 const TICK_LABEL_WIDTH = 42;
-const EMPTY_FORECAST: IndexHistoryForecastDay[] = [];
 const scoreFormatter = new Intl.NumberFormat('it-IT', {
   minimumFractionDigits: 1,
   maximumFractionDigits: 1,
@@ -35,8 +35,9 @@ const scoreFormatter = new Intl.NumberFormat('it-IT', {
 export type IndexHistoryChartProps = {
   history: IndexHistoryPointData;
   contentWidth: number;
-  /** Not supplied today. Future values render after the current day as dashed lines. */
-  forecast?: IndexHistoryForecastDay[];
+  forecast?: ForecastPoint | null;
+  currentPorcini?: { indexDate: string; porciniScore: number | null };
+  selectedForecastDate?: string | null;
 };
 
 function shortNumericDate(date: string): string {
@@ -64,25 +65,25 @@ const MemoLineChart = React.memo(LineChart);
 export function IndexHistoryChart({
   history,
   contentWidth,
-  forecast = EMPTY_FORECAST,
+  forecast = null,
+  currentPorcini,
+  selectedForecastDate,
 }: IndexHistoryChartProps) {
-  const futureDays = React.useMemo(
-    () => forecast.filter((day) => day.date > history.indexDate),
-    [forecast, history.indexDate],
-  );
   const axisDays = React.useMemo(
-    () => [...history.days, ...futureDays],
-    [futureDays, history.days],
+    () => buildIndexTimeline(history, forecast, currentPorcini),
+    [history, forecast, currentPorcini?.indexDate, currentPorcini?.porciniScore],
   );
+  const hasForecast = axisDays.some(day => day.predicted);
   const plotWidth = chartWidthForViewport(contentWidth);
   const currentIndex = Math.max(
     0,
-    axisDays.findIndex((day) => day.date === history.indexDate),
+    axisDays.findIndex((day) => day.date === (currentPorcini?.indexDate ?? history.indexDate)),
   );
   const spacing = axisDays.length > 1 ? plotWidth / (axisDays.length - 1) : plotWidth;
-  const currentX = lineChartX(currentIndex, axisDays.length, plotWidth);
-  const [selectedIndex, setSelectedIndex] = React.useState(currentIndex);
-  const selectedIndexRef = React.useRef(currentIndex);
+  const initialIndex = selectedForecastDate ? Math.max(currentIndex, axisDays.findIndex(day => day.date === selectedForecastDate)) : currentIndex;
+  const currentX = lineChartX(initialIndex, axisDays.length, plotWidth);
+  const [selectedIndex, setSelectedIndex] = React.useState(initialIndex);
+  const selectedIndexRef = React.useRef(initialIndex);
   const gestureDirectionRef = React.useRef<'pending' | 'horizontal' | 'vertical'>('pending');
   const gestureLeftRef = React.useRef(0);
   const selectionX = React.useRef(new Animated.Value(currentX)).current;
@@ -91,11 +92,11 @@ export function IndexHistoryChart({
   selectedIndexRef.current = selectedIndex;
 
   React.useEffect(() => {
-    selectedIndexRef.current = currentIndex;
+    selectedIndexRef.current = initialIndex;
     pendingIndexRef.current = null;
     selectionX.setValue(currentX);
-    setSelectedIndex(currentIndex);
-  }, [currentIndex, currentX, history.col, history.row, history.version, selectionX]);
+    setSelectedIndex(initialIndex);
+  }, [initialIndex, currentX, history.col, history.row, history.version, selectionX]);
 
   React.useEffect(
     () => () => {
@@ -152,25 +153,13 @@ export function IndexHistoryChart({
     [axisDays, currentIndex],
   );
   const forecastPorciniData = React.useMemo<lineDataItem[]>(
-    () => axisDays.map((day, index) => ({
-      value: index >= currentIndex
-        ? (index === currentIndex ? history.days[currentIndex]?.porciniScore : day.porciniScore) ?? undefined
-        : undefined,
-      hideDataPoint: true,
-    })),
-    [axisDays, currentIndex, history.days],
-  );
-  const forecastFinferliData = React.useMemo<lineDataItem[]>(
-    () => axisDays.map((day, index) => ({
-      value: index >= currentIndex
-        ? (index === currentIndex ? history.days[currentIndex]?.finferliScore : day.finferliScore) ?? undefined
-        : undefined,
-      hideDataPoint: true,
-    })),
-    [axisDays, currentIndex, history.days],
+    () => axisDays.map(day => ({ value: day.porciniForecast ?? undefined,
+      hideDataPoint: !day.predicted || day.porciniForecast === null, dataPointColor: COLORS.porcini, dataPointRadius: 2 })),
+    [axisDays],
   );
   const safeSelectedIndex = Math.min(Math.max(selectedIndex, 0), Math.max(axisDays.length - 1, 0));
   const selectedDay = axisDays[safeSelectedIndex];
+  const selectedPorcini = selectedDay?.predicted ? selectedDay.porciniForecast : selectedDay?.porciniScore;
   const tickIndices = React.useMemo(
     () => indexHistoryTickIndices(axisDays.length, plotWidth),
     [axisDays.length, plotWidth],
@@ -212,18 +201,14 @@ export function IndexHistoryChart({
     onPanResponderTerminationRequest: () => gestureDirectionRef.current === 'vertical',
     onShouldBlockNativeResponder: () => gestureDirectionRef.current !== 'vertical',
   }), [finishGesture, selectAtX]);
-  const forecastProps = React.useMemo(() => futureDays.length > 0 ? {
+  const forecastProps = React.useMemo(() => hasForecast ? {
     data3: forecastPorciniData,
-    data4: forecastFinferliData,
     color3: COLORS.porcini,
-    color4: COLORS.finferli,
     thickness3: 2,
-    thickness4: 2,
     strokeDashArray3: [5, 4],
-    strokeDashArray4: [5, 4],
-  } : {}, [forecastFinferliData, forecastPorciniData, futureDays.length]);
-  const hasAnyValue = history.days.some(
-    (day) => day.porciniScore !== null || day.finferliScore !== null,
+  } : {}, [forecastPorciniData, hasForecast]);
+  const hasAnyValue = axisDays.some(
+    (day) => day.porciniScore !== null || day.finferliScore !== null || day.porciniForecast !== null,
   );
 
   return (
@@ -232,7 +217,7 @@ export function IndexHistoryChart({
         <View>
           <Text style={styles.title}>Andamento recente</Text>
           <Text style={styles.period}>
-            {formatItalianDate(history.dateFrom)} – {formatItalianDate(history.dateTo)}
+            {formatItalianDate(history.dateFrom)} – {formatItalianDate(axisDays.at(-1)?.date ?? history.dateTo)}
           </Text>
         </View>
         <Text style={styles.unit}>score 0–100</Text>
@@ -246,19 +231,19 @@ export function IndexHistoryChart({
           <View style={[styles.legendLine, { backgroundColor: COLORS.finferli }]} />
           <Text style={styles.legendText}>Finferli</Text>
         </View>
-        <View style={styles.legendItem}>
-          <View style={styles.currentLegendMark} />
-          <Text style={styles.legendText}>Oggi</Text>
-        </View>
+        {hasForecast && <View style={styles.legendItem}>
+          <View style={{ width: 18, borderTopWidth: 2, borderStyle: 'dashed', borderColor: COLORS.porcini }} />
+          <Text style={styles.legendText}>Previsione porcini</Text>
+        </View>}
       </View>
       <View style={styles.selectionSummary} accessibilityLiveRegion="polite">
         <View style={styles.selectionDateBlock}>
-          <Text style={styles.selectionLabel}>GIORNO SELEZIONATO</Text>
+          <Text style={styles.selectionLabel}>{selectedDay?.predicted ? 'PREVISIONE' : 'GIORNO SELEZIONATO'}</Text>
           <Text style={styles.selectionDate}>{formatItalianDate(selectedDay?.date ?? history.indexDate)}</Text>
         </View>
         <View style={styles.selectionScore}>
           <Text style={[styles.selectionSpecies, { color: COLORS.porcini }]}>Porcini</Text>
-          <Text style={styles.selectionValue}>{formatDisplayScore(selectedDay?.porciniScore)}</Text>
+          <Text style={styles.selectionValue}>{formatDisplayScore(selectedPorcini)}</Text>
         </View>
         <View style={styles.selectionScore}>
           <Text style={[styles.selectionSpecies, { color: COLORS.finferli }]}>Finferli</Text>
@@ -268,10 +253,10 @@ export function IndexHistoryChart({
       <View
         accessible
         accessibilityRole="adjustable"
-        accessibilityLabel={`Grafico storico indice di ${history.days.length} giorni`}
+        accessibilityLabel={`Andamento indice${hasForecast ? ' e previsione porcini tratteggiata' : ''}`}
         accessibilityHint="Scorri verso l'alto o il basso per cambiare il giorno selezionato"
         accessibilityValue={{
-          text: `${formatItalianDate(selectedDay?.date ?? history.indexDate)}: porcini ${formatAccessibleScore(selectedDay?.porciniScore ?? null)}, finferli ${formatAccessibleScore(selectedDay?.finferliScore ?? null)}. I giorni senza dati sono mostrati come interruzioni.`,
+          text: `${selectedDay?.predicted ? 'Previsione ' : 'Indice '}${formatItalianDate(selectedDay?.date ?? history.indexDate)}: porcini ${formatAccessibleScore(selectedPorcini ?? null)}, finferli ${formatAccessibleScore(selectedDay?.finferliScore ?? null)}. I giorni senza dati sono mostrati come interruzioni.`,
         }}
         accessibilityActions={[
           { name: 'increment', label: 'Giorno successivo' },
@@ -279,10 +264,12 @@ export function IndexHistoryChart({
         ]}
         onAccessibilityAction={(event) => {
           if (event.nativeEvent.actionName === 'increment') {
-            commitSelection(Math.min(safeSelectedIndex + 1, axisDays.length - 1));
+            selectAtX(lineChartX(Math.min(safeSelectedIndex + 1, axisDays.length - 1), axisDays.length, plotWidth));
+            flushSelection();
           }
           if (event.nativeEvent.actionName === 'decrement') {
-            commitSelection(Math.max(safeSelectedIndex - 1, 0));
+            selectAtX(lineChartX(Math.max(safeSelectedIndex - 1, 0), axisDays.length, plotWidth));
+            flushSelection();
           }
         }}
       >

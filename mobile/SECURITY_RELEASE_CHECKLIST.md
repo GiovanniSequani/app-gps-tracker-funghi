@@ -4,14 +4,19 @@ Questa checklist è obbligatoria per ogni release che include SEC-AUD-003, 007, 
 
 ## Stato OTA della release 1.9.0
 
-`expo.updates.enabled` è `false`: la release 1.9.0 non scarica aggiornamenti OTA. Le modifiche richiedono una nuova build distribuita tramite Google Play. La riattivazione di EAS Update non è pianificata.
+Le build `production` impostano `expo.updates.enabled` a `false`: nessuna
+release distribuita con Google Play accetta OTA. Le build `preview` impostano
+esplicitamente la modalità `FUNGHITRACKER_OTA_MODE=preview` e ricevono update
+solo dal canale EAS `preview`, per sviluppo e collaudo interno. Non pubblicare
+mai update sul canale `production` e non usare la build preview per Play.
 
 ## Prima della build
 
 - [ ] `npm run typecheck`
 - [ ] `npm test`
 - [ ] `npx expo-doctor`
-- [ ] `npx expo config --type public` mostra `android.allowBackup: false`, `updates.enabled: false` e i plugin SecureStore/backup iOS.
+- [ ] Per production, `npx expo config --type public` mostra `android.allowBackup: false`, `updates.enabled: false` e i plugin SecureStore/backup iOS.
+- [ ] Per preview, `$env:FUNGHITRACKER_OTA_MODE='preview'; npx expo config --type public` mostra `updates.enabled: true`; il canale della build deve essere soltanto `preview`.
 - [ ] Nessun file `.pem`, token, GPX, database, draft o export è presente nel repository o nell’archivio EAS.
 - [ ] Le variabili EAS contengono soltanto `EXPO_PUBLIC_SUPABASE_URL` e `EXPO_PUBLIC_SUPABASE_ANON_KEY` client-safe.
 

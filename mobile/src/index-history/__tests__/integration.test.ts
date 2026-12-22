@@ -16,11 +16,12 @@ describe('index-history UI integration', () => {
     expect(chart).toContain('I giorni senza dati sono mostrati come interruzioni');
   });
 
-  it('riserva serie forecast tratteggiate senza richiederle al client attuale', () => {
-    expect(chart).toContain('forecast = EMPTY_FORECAST');
+  it('estende soltanto i porcini con la previsione tratteggiata', () => {
+    expect(chart).toContain('buildIndexTimeline');
     expect(chart).toContain('strokeDashArray3: [5, 4]');
-    expect(chart).toContain('strokeDashArray4: [5, 4]');
-    expect(screen).not.toMatch(/forecastLoader|loadForecast|fetchForecast/);
+    expect(chart).not.toContain('strokeDashArray4');
+    expect(screen).toContain('useForecastPoint');
+    expect(screen).toContain('Analisi del');
   });
 
   it('mantiene il gesto orizzontale agganciato e aggiorna i valori al massimo una volta per frame', () => {

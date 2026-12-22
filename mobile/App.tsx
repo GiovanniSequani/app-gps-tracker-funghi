@@ -30,6 +30,10 @@ import IndiceScreen, { ActiveLayer } from './IndiceScreen';
 import { IndiceLayerTiles } from './IndiceLayers';
 import PointDetailsScreen from './src/point-details/PointDetailsScreen';
 import IndexAnalysisScreen from './src/index-data/IndexAnalysisScreen';
+import { useForecast } from './src/forecast/useForecast';
+import { canAccessForecast } from './src/forecast/types';
+import { ForecastLayer } from './src/forecast/ForecastLayer';
+import { buildIndexCalendar, latestIndexDate } from './src/forecast/calendar';
 import { IndexPopupSummary } from './src/index-data/IndexPopupSummary';
 import AccountArchiveScreen from './src/account/AccountArchiveScreen';
 import CloudTrackEditor from './src/account/CloudTrackEditor';
@@ -457,6 +461,11 @@ export default function App() {
   const accountLifecycle = useAccountLifecycle(accountSession.session, accountSession.loading);
   const indexAccessReady = !accountSession.loading && !accountLifecycle.loading;
   const fullIndexAccess = Boolean(accountSession.session && accountLifecycle.fullAccess);
+  const forecastAllowed = canAccessForecast(Boolean(accountSession.session),
+    !indexAccessReady || Boolean(accountLifecycle.error) || accountLifecycle.usingCachedAccess || accountSession.offline,
+    accountLifecycle.access);
+  const forecastControl = useForecast(forecastAllowed ? accountSession.session!.user.id : null, appIsActive, networkOnline);
+  const [forecastDate, setForecastDate] = React.useState<string | null>(null);
   const canQueueRecordingLocally = Boolean(
     accountSession.session
     && (
@@ -1637,6 +1646,9 @@ export default function App() {
       highlightedRoute={highlightedRoute}
       activeLayer={activeLayer}
       setActiveLayer={setActiveLayer}
+      forecastControl={forecastControl}
+      forecastDate={activeLayer === 'porcini' ? forecastDate : null}
+      setForecastDate={setForecastDate}
       tileDate={tileDate}
       setTileDate={setTileDate}
       tileVersion={tileVersion}
@@ -1659,7 +1671,7 @@ export default function App() {
   ), [
     recording, recordingActionBusy, recoveryChecking, mapRecordingStatus, mapPath, currentPosition, positionApproximate, mapMarkers, cameraCommand, initialCenter, showAll, visibleMarkers,
     addedRoutes, combinedRoutesOnMap, highlightedRoute, tileSets, allTileSets, tilesLoading, tilesError, tileRetryExhausted,
-    activeLayer, tileDate, tileVersion, tileOpacity,
+    activeLayer, tileDate, tileVersion, tileOpacity, forecastControl.forecast, forecastControl.status, forecastControl.retry, forecastDate,
     runCameraCommand, addMarker, removeRouteFromMap, pauseRecording, resumeRecording, stopRecording,
     previewCloudTrackEdit, finishCloudTrackEdit, cloudEditRequest, accountLifecycle.fullAccess,
     fullIndexAccess, retryTileBootstrap
@@ -2054,7 +2066,10 @@ const MemoMapCanvas = React.memo(function MemoMapCanvas(props: any) {
         />
       )}
 
-      {!tilesLoading && tileDate && tileVersion && (
+      {props.forecastDate && props.forecastDate > props.latestIndexDate && activeLayer === 'porcini' && props.forecastControl?.forecast && (
+        <ForecastLayer forecast={props.forecastControl.forecast} date={props.forecastDate} opacity={tileOpacity} />
+      )}
+      {!props.forecastDate && !tilesLoading && tileDate && tileVersion && (
         <IndiceLayerTiles activeLayer={activeLayer} date={tileDate} version={tileVersion} opacity={tileOpacity} />
       )}
 
@@ -2225,28 +2240,36 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
     tileSets, allTileSets, tileOpacity, setTileOpacity,
     tilesLoading, onShowIndexAccessNotice, minTop = 56,
   } = props;
+  const forecast = props.forecastControl.forecast;
+  const selectedDate = props.forecastDate ?? tileDate;
+  const calendar = buildIndexCalendar(tileSets, forecast?.manifest.dates,
+    latestIndexDate(allTileSets, forecast?.manifest.official_index_date));
+  const forecastDates = calendar.filter(day => !day.tileSet).map(day => day.date);
+  const forecastUnavailable = !!props.forecastDate && !forecastDates.includes(props.forecastDate);
+  const chooseDay = (day: typeof calendar[number]) => {
+    if (day.tileSet) {
+      props.setForecastDate(null);
+      setTileDate(day.tileSet.date); setTileVersion(day.tileSet.version);
+    } else { setActiveLayer('porcini'); props.setForecastDate(day.date); }
+  };
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const [indexPanelCollapsed, setIndexPanelCollapsed] = React.useState(false);
   const [calendarOpen, setCalendarOpen] = React.useState(false);
   const [panelSide, setPanelSide] = React.useState<'left' | 'right'>('right');
-  const panelWidth = indexPanelCollapsed ? 144 : 190;
-  const panelHeight = indexPanelCollapsed ? 50 : 228;
+  const panelWidth = indexPanelCollapsed ? 174 : 190;
+  const panelHeight = indexPanelCollapsed ? 72 : 252;
   const [panelPos, setPanelPos] = React.useState(() => ({
     x: Math.max(8, screenWidth - panelWidth - 8),
     y: Math.max(96, minTop),
   }));
   const panelPosRef = React.useRef(panelPos);
   const panelStartPosRef = React.useRef(panelPos);
-  const activeTileIndex = tileSets.findIndex((tile: TileSet) => tile.date === tileDate && tile.version === tileVersion);
-  const canSelectOlderTile = activeTileIndex >= 0 && activeTileIndex < tileSets.length - 1;
-  const canSelectNewerTile = activeTileIndex > 0;
-  const selectedTileLabel = React.useMemo(() => {
-    if (!tileDate) return 'Data non disponibile';
-    const parsed = new Date(`${tileDate.replace(/_/g, '-')}T12:00:00`);
-    return Number.isNaN(parsed.getTime())
-      ? tileDate.replace(/_/g, '/')
-      : parsed.toLocaleDateString('it-IT', { day: 'numeric', month: 'short', year: 'numeric' });
-  }, [tileDate]);
+  const activeTileIndex = calendar.findIndex(day => day.date === selectedDate?.replace(/_/g, '-'));
+  const canSelectOlderTile = activeTileIndex > 0;
+  const canSelectNewerTile = activeTileIndex >= 0 && activeTileIndex < calendar.length - 1;
+  const selectedTileLabel = selectedDate
+    ? new Date(selectedDate.replace(/_/g, '-') + 'T12:00:00').toLocaleDateString('it-IT', { day: 'numeric', month: 'short', year: 'numeric' })
+    : 'Data non disponibile';
   const opacitySteps = [0.25, 0.5, 0.75, 1];
   const panelBounds = React.useMemo(() => {
     const minX = 8;
@@ -2295,12 +2318,10 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
   );
 
   const selectTileAt = (index: number) => {
-    if (index < 0 || index >= tileSets.length) return;
-    setTileDate(tileSets[index].date);
-    setTileVersion(tileSets[index].version);
+    if (calendar[index]) chooseDay(calendar[index]);
   };
 
-  if (activeLayer === 'off' || tilesLoading || !tileDate || !tileVersion) return null;
+  if (activeLayer === 'off') return null;
 
   return (
     <>
@@ -2312,7 +2333,7 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
       ]}
     >
       <View style={mStyles.indexPanelHeader} {...panelPanResponder.panHandlers}>
-        <Text style={mStyles.indexPanelTitle}>Indice</Text>
+        <Text style={mStyles.indexPanelTitle}>{props.forecastDate ? 'Previsione' : 'Indice'}</Text>
         <View style={mStyles.indexPanelActions}>
           <TouchableOpacity onPress={() => setIndexPanelCollapsed((value: boolean) => !value)} style={mStyles.indexCloseBtn} hitSlop={{ top: 5, bottom: 5, left: 5, right: 5 }} accessibilityLabel={indexPanelCollapsed ? 'Espandi controlli indice' : 'Riduci controlli indice'}>
             <Text style={mStyles.indexCloseText}>{indexPanelCollapsed ? '+' : '-'}</Text>
@@ -2323,6 +2344,8 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
         </View>
       </View>
 
+      {indexPanelCollapsed && <Text style={mStyles.indexDatasetHint}>{selectedTileLabel}</Text>}
+      {forecastUnavailable && <Text style={mStyles.indexDatasetHint}>Previsione non disponibile</Text>}
       {!indexPanelCollapsed && (
         <>
           <View style={mStyles.indexSpeciesRow}>
@@ -2332,7 +2355,7 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
               return (
                 <TouchableOpacity
                   key={layer}
-                  onPress={() => setActiveLayer(layer)}
+                  onPress={() => { props.setForecastDate(null); setActiveLayer(layer); }}
                   style={[mStyles.indexSpeciesBtn, active && { borderColor: color, backgroundColor: `${color}33` }]}
                   accessibilityRole="button"
                   accessibilityState={{ selected: active }}
@@ -2348,7 +2371,7 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
 
           <View style={mStyles.indexDatasetRow}>
             <TouchableOpacity
-              onPress={() => selectTileAt(activeTileIndex + 1)}
+              onPress={() => selectTileAt(activeTileIndex - 1)}
               style={[mStyles.indexArrowBtn, !canSelectOlderTile && mStyles.indexArrowBtnDisabled]}
               disabled={!canSelectOlderTile}
             >
@@ -2360,7 +2383,7 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
               accessibilityRole="button"
               accessibilityLabel={`Apri calendario indice, data selezionata ${selectedTileLabel}`}
             >
-              <Text style={mStyles.indexDatasetLabel}>Data</Text>
+              <Text style={mStyles.indexDatasetLabel}>{props.forecastDate ? 'Previsione porcini' : 'Data indice'}</Text>
               <View style={mStyles.indexDatasetValueRow}>
                 <Text style={mStyles.indexDatasetValue} numberOfLines={1}>{selectedTileLabel}</Text>
                 <CalendarDays size={14} color={UI.textSec} />
@@ -2370,7 +2393,7 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
               )}
             </TouchableOpacity>
             <TouchableOpacity
-              onPress={() => selectTileAt(activeTileIndex - 1)}
+              onPress={() => selectTileAt(activeTileIndex + 1)}
               style={[mStyles.indexArrowBtn, !canSelectNewerTile && mStyles.indexArrowBtnDisabled]}
               disabled={!canSelectNewerTile}
             >
@@ -2402,10 +2425,14 @@ const QuickIndexPanel = React.memo(function QuickIndexPanel(props: any) {
     </View>
     <IndexDateCalendarModal
       visible={calendarOpen}
-      selectedDate={tileDate}
+      selectedDate={selectedDate}
+      forecastDates={forecastDates}
+      forecastControl={props.forecastControl}
+      onSelectForecast={(date) => { setActiveLayer('porcini'); props.setForecastDate(date); }}
       allowedTileSets={tileSets}
       allTileSets={allTileSets}
       onSelect={(tile) => {
+        props.setForecastDate(null);
         setTileDate(tile.date);
         setTileVersion(tile.version);
       }}
@@ -2631,6 +2658,9 @@ function MainUI(props: any) {
 
       {/* ── MAPPA ─────────────────────────────────────────────────────────── */}
       <MemoMapCanvas
+        latestIndexDate={latestIndexDate(allTileSets, props.forecastControl.forecast?.manifest.official_index_date)}
+        forecastControl={props.forecastControl}
+        forecastDate={props.forecastDate}
         cameraCommand={cameraCommand}
         runCameraCommand={runCameraCommand}
         followLocationRef={followLocationRef}
@@ -2702,6 +2732,9 @@ function MainUI(props: any) {
       )}
 
       {!editingCloudRoute && <QuickIndexPanel
+        forecastControl={props.forecastControl}
+        forecastDate={props.forecastDate}
+        setForecastDate={props.setForecastDate}
         activeLayer={activeLayer}
         setActiveLayer={setActiveLayer}
         tileDate={tileDate}
@@ -2963,6 +2996,8 @@ function MainUI(props: any) {
       >
         {indexAnalysisPoint && (
           <IndexAnalysisScreen
+            forecastControl={props.forecastControl}
+            selectedForecastDate={props.forecastDate}
             point={indexAnalysisPoint}
             initialSpecies={activeLayer === 'finferli' ? 'finferli' : 'porcini'}
             onClose={closeIndexAnalysis}

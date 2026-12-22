@@ -1,21 +1,17 @@
 # Indice documentazione
 
-Leggere `../AGENTS.md` prima di lavorare nel repository.
-
 ## Coordinamento
 
 - `account-access-privacy-rollout.md`: backlog autorevole per account
   contributore, accesso pubblico/riservato all'indice, documenti legali,
   cancellazione, export, lifecycle temporaneo dei dataset modelling e rollout.
   Aggiornare stati e diario durante l'esecuzione dei task.
-- `legal/README.md`: indice delle bozze legali pubbliche e dei documenti
-  interni di conformità. I file sono bozze non efficaci fino ad approvazione
-  legale e allineamento del codice.
+- [Termini](https://web-funghi-index.pages.dev/termini/),
+  [Privacy](https://web-funghi-index.pages.dev/privacy/) e
+  [Account e dati](https://web-funghi-index.pages.dev/account-e-dati/).
 
 ## Contratti e regole
 
-- `index-access-contract.md`: finestre `D-28..D` e `D-28..D-7` per account
-  attivi e accesso limitato.
 - `contributor-account-contract.md`: schema target minimo e stati dell'account
   contributore.
 - `auth-email-setup.md`: configurazione, audit e collaudo di Gmail SMTP,

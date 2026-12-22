@@ -114,8 +114,8 @@ Every object has one canonical, non-user-chosen path:
 <auth.uid()>/<track_id>.gpx.gz
 ```
 
-The bucket is private. There are no permanent public URLs. Download with the
-authenticated Storage API; if a signed URL is needed, keep it short-lived.
+The bucket is private. There are no public or signed GPX URLs. Download only
+with the authenticated Storage API and the current user JWT.
 The preferred archive listing is `user_gpx_tracks`, not a global Storage
 listing. Storage RLS still allows listing only objects inside the caller's own
 folder and having matching metadata.

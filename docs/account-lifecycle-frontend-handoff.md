@@ -1,6 +1,6 @@
 # Frontend contract: contributor account lifecycle
 
-## AND-REL-001 GPX download change
+## GPX authenticated download contract
 
 After migrations `202609120001` and `202609120002`, clients must download an
 owned GPX with `supabase.storage.from('user-gpx').download(storage_path)` while

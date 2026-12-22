@@ -4,7 +4,6 @@ import os
 import re
 import sys
 import subprocess
-import traceback
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -58,14 +57,21 @@ def pipeline_log(name: str, log_dir: Path | str = DEFAULT_LOG_DIR):
             sys.stderr = old_stderr
 
 
-def run_logged_main(name: str, func) -> None:
-    with pipeline_log(name):
+def run_logged_main(
+    name: str,
+    func,
+    log_dir: Path | str = DEFAULT_LOG_DIR,
+) -> None:
+    with pipeline_log(name, log_dir):
         try:
             func()
         except SystemExit:
             raise
-        except Exception:
-            traceback.print_exc()
+        except Exception as exc:
+            # A nested HTTP/Storage exception can contain an object path, URL,
+            # token or response body. Persist only the error class in pipeline
+            # logs; the originating command is responsible for safe details.
+            print(f"[PIPELINE ERROR] error={type(exc).__name__}")
             raise SystemExit(1)
 
 

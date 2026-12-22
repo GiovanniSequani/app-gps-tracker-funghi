@@ -1,4 +1,6 @@
 import React from 'react';
+import { ForecastInfo } from '../forecast/ForecastInfo';
+import { useForecastPoint, type ForecastControl } from '../forecast/useForecast';
 import {
   ActivityIndicator,
   BackHandler,
@@ -168,13 +170,18 @@ export default function IndexAnalysisScreen({
   onClose,
   loader,
   historyLoader,
+  forecastControl,
+  selectedForecastDate,
 }: {
   point: PointCoordinate;
   initialSpecies: IndexSpecies;
   onClose: () => void;
   loader?: IndexPointLoader;
   historyLoader?: IndexHistoryLoader;
+  forecastControl?: ForecastControl;
+  selectedForecastDate?: string | null;
 }) {
+  const forecastPoint = useForecastPoint(point, forecastControl?.forecast ?? null);
   const { state, retry } = useIndexPoint(point, true, loader);
   const { state: historyState, retry: retryHistory } = useIndexHistory(point, true, historyLoader);
   const { width: windowWidth } = useWindowDimensions();
@@ -254,7 +261,18 @@ export default function IndexAnalysisScreen({
           </View>
         )}
         {historyState.status === 'ready' && (
-          <IndexHistoryChart history={historyState.data} contentWidth={windowWidth} />
+          <IndexHistoryChart history={historyState.data} contentWidth={windowWidth}
+            forecast={forecastPoint.data} selectedForecastDate={selectedForecastDate}
+            currentPorcini={state.status === 'ready' ? state.data : undefined} />
+        )}
+        {forecastControl?.forecast && (
+          <View style={{ paddingHorizontal: 16 }}><ForecastInfo forecast={forecastControl.forecast} /></View>
+        )}
+        {(forecastPoint.loading || forecastPoint.message || forecastControl?.status === 'error' || forecastControl?.status === 'unavailable' || forecastControl?.status === 'loading') && (
+          <TouchableOpacity style={{ paddingHorizontal: 16, paddingVertical: 12, minHeight: 44 }} accessibilityRole="button"
+            onPress={() => { forecastPoint.retry(); forecastControl?.retry(); }}>
+            <Text style={styles.date}>{forecastPoint.loading || forecastControl?.status === 'loading' ? 'Caricamento previsione…' : `${forecastPoint.message ?? 'Previsione non disponibile.'} Riprova`}</Text>
+          </TouchableOpacity>
         )}
 
         {state.status === 'loading' && (
@@ -287,6 +305,7 @@ export default function IndexAnalysisScreen({
 
         {state.status === 'ready' && (
           <>
+            <Text style={[styles.date, { paddingHorizontal: 16, paddingVertical: 12 }]}>Analisi del {formatItalianDate(state.data.indexDate)}</Text>
             <View style={styles.scores} accessibilityRole="summary">
               <Score label="Porcini" value={state.data.porciniScore} />
               <View style={styles.scoreDivider} />
